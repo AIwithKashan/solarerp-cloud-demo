@@ -16,80 +16,82 @@ export async function getSummaryMetrics(): Promise<ActionResult<{
   liquidCash: number;
 }>> {
   try {
-
-    
     const now = new Date();
     const firstDay = getLocalISODate(new Date(now.getFullYear(), now.getMonth(), 1));
     const lastDay = getLocalISODate(new Date(now.getFullYear(), now.getMonth() + 1, 0));
     
-    const sales = await prisma.sale.findMany({
-      where: { sale_date: { gte: firstDay, lte: lastDay } },
-      select: { net_total: true }
-    });
+    // Execute all top-level queries in parallel
+    const [sales, accounts, unpaidPurchases, unpaidSales, allVouchers, allSalePayments, allPurchasePayments, allJvLines] = await Promise.all([
+      prisma.sale.findMany({
+        where: { sale_date: { gte: firstDay, lte: lastDay } },
+        select: { net_total: true }
+      }),
+      prisma.account.findMany({
+        select: { id: true, account_type: true, balance: true }
+      }),
+      prisma.purchase.aggregate({
+        where: { paymentStatus: { in: ['unpaid', 'partial'] }, supplier_id: { not: null } },
+        _sum: { remainingAmount: true }
+      }),
+      prisma.sale.aggregate({
+        where: { status: { in: ['unpaid', 'partial'] }, customer_id: { not: null } },
+        _sum: { remaining_balance: true }
+      }),
+      prisma.voucher.findMany({
+        select: { main_account_id: true, party_account_id: true, direction: true, amount: true }
+      }),
+      prisma.salePayment.findMany({
+        select: { payment_account_id: true, amount: true }
+      }),
+      prisma.paymentVoucher.findMany({
+        select: { paidFromAccountId: true, amount: true }
+      }),
+      prisma.journalVoucherLine.findMany({
+        select: { account_id: true, debit: true, credit: true }
+      })
+    ]);
     
     const monthlyRevenue = sales.reduce((sum, s) => sum + s.net_total, 0);
-
-    const accounts = await prisma.account.findMany({
-      select: { id: true, account_type: true, balance: true }
-    });
+    const totalReceivables = unpaidSales._sum.remaining_balance || 0;
+    const totalPayables = unpaidPurchases._sum.remainingAmount || 0;
     
-    // Total Receivables & Payables based on unpaid invoices
-    const unpaidPurchases = await prisma.purchase.aggregate({
-      where: { paymentStatus: { in: ['unpaid', 'partial'] }, supplier_id: { not: null } },
-      _sum: { remainingAmount: true }
-    });
-    
-    const unpaidSales = await prisma.sale.aggregate({
-      where: { status: { in: ['unpaid', 'partial'] }, customer_id: { not: null } },
-      _sum: { remaining_balance: true }
-    });
-
-    let totalReceivables = unpaidSales._sum.remaining_balance || 0;
-    let totalPayables = unpaidPurchases._sum.remainingAmount || 0;
-    
-    // Liquid Cash = Opening Balances + Receipts - Payments + JVs for Cash and Bank Accounts
+    // In-memory calculation for Liquid Cash (zero extra database roundtrips)
     const cashBankAccounts = accounts.filter(a => ['Cash Account', 'Bank Account', 'Cash', 'Bank'].includes(a.account_type));
+    const cashBankIds = new Set(cashBankAccounts.map(a => a.id));
     let liquidCash = 0;
 
     for (const acc of cashBankAccounts) {
       let balance = acc.balance || 0;
-      
-      // Vouchers where this is main account
-      const mainVouchers = await prisma.voucher.findMany({ where: { main_account_id: acc.id } });
-      mainVouchers.forEach(v => {
-        if (v.direction === 'receipt') balance += v.amount;
-        if (v.direction === 'payment') balance -= v.amount;
-      });
 
-      // Vouchers where this is party account
-      const partyVouchers = await prisma.voucher.findMany({ where: { party_account_id: acc.id } });
-      partyVouchers.forEach(v => {
-        if (v.direction === 'receipt') balance -= v.amount;
-        if (v.direction === 'payment') balance += v.amount;
-      });
+      for (const v of allVouchers) {
+        if (v.main_account_id === acc.id) {
+          if (v.direction === 'receipt') balance += v.amount;
+          if (v.direction === 'payment') balance -= v.amount;
+        }
+        if (v.party_account_id === acc.id) {
+          if (v.direction === 'receipt') balance -= v.amount;
+          if (v.direction === 'payment') balance += v.amount;
+        }
+      }
 
-      // Sale Payments
-      const salePayments = await prisma.salePayment.aggregate({
-        where: { payment_account_id: acc.id },
-        _sum: { amount: true }
-      });
-      balance += salePayments._sum.amount || 0;
+      for (const sp of allSalePayments) {
+        if (sp.payment_account_id === acc.id) {
+          balance += sp.amount;
+        }
+      }
 
-      // Purchase Payments
-      const purchasePayments = await prisma.paymentVoucher.aggregate({
-        where: { paidFromAccountId: acc.id },
-        _sum: { amount: true }
-      });
-      balance -= purchasePayments._sum.amount || 0;
+      for (const pp of allPurchasePayments) {
+        if (pp.paidFromAccountId === acc.id) {
+          balance -= pp.amount;
+        }
+      }
 
-      // Journal Vouchers
-      const jvLines = await prisma.journalVoucherLine.findMany({
-        where: { account_id: acc.id }
-      });
-      jvLines.forEach(line => {
-        balance += line.debit;
-        balance -= line.credit;
-      });
+      for (const jv of allJvLines) {
+        if (jv.account_id === acc.id) {
+          balance += jv.debit;
+          balance -= jv.credit;
+        }
+      }
 
       liquidCash += balance;
     }
@@ -119,11 +121,46 @@ export async function getLowStockAlerts(): Promise<ActionResult<any[]>> {
 
 export async function getRecentActivity(): Promise<ActionResult<any[]>> {
   try {
-
+    const [sales, purchases, vouchers] = await Promise.all([
+      prisma.sale.findMany({ take: 10, orderBy: { created_at: 'desc' } }),
+      prisma.purchase.findMany({ take: 10, orderBy: { created_at: 'desc' } }),
+      prisma.voucher.findMany({ take: 10, orderBy: { created_at: 'desc' } })
+    ]);
     
-    const sales = await prisma.sale.findMany({ take: 10, orderBy: { created_at: 'desc' } });
-    const purchases = await prisma.purchase.findMany({ take: 10, orderBy: { created_at: 'desc' } });
-    const vouchers = await prisma.voucher.findMany({ take: 10, orderBy: { created_at: 'desc' } });
+    const combined = [
+      ...sales.map(s => ({
+        source_type: 'Sale',
+        source_id: s.id,
+        txn_date: s.sale_date,
+        description: `Sale ${s.invoice_no}`,
+        amount: s.net_total,
+        created_at: s.created_at
+      })),
+      ...purchases.map(p => ({
+        source_type: 'Purchase',
+        source_id: p.id,
+        txn_date: p.purchase_date,
+        description: `Purchase ${p.invoice_no}`,
+        amount: p.amount,
+        created_at: p.created_at
+      })),
+      ...vouchers.map(v => ({
+        source_type: 'Voucher',
+        source_id: v.id,
+        txn_date: v.voucher_date,
+        description: `Voucher ${v.voucher_no} - ${v.voucher_type}`,
+        amount: v.amount,
+        created_at: v.created_at
+      }))
+    ];
+    
+    combined.sort((a, b) => b.created_at.getTime() - a.created_at.getTime());
+    
+    return { success: true, data: combined.slice(0, 5) };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to fetch recent activity' };
+  }
+}
     
     const combined = [
       ...sales.map(s => ({

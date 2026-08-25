@@ -12,12 +12,13 @@ function extractMessage(err: unknown, fallback: string): string {
 // ─── 1. Daily Book & Account Ledger ────────────────────────────────────────────────────────────
 export async function getDailyBook(startDate: string, endDate: string, accountId?: string): Promise<ActionResult<DailyBookReport>> {
   try {
-    
-    const sales = await prisma.sale.findMany({  });
-    const salePayments = await prisma.salePayment.findMany({ include: { sale: true } });
-    const purchases = await prisma.purchase.findMany({  });
-    const vouchers = await prisma.voucher.findMany({  });
-    const jvLines = await prisma.journalVoucherLine.findMany({ include: { voucher: true } });
+    const [sales, salePayments, purchases, vouchers, jvLines] = await Promise.all([
+      prisma.sale.findMany(),
+      prisma.salePayment.findMany({ include: { sale: true } }),
+      prisma.purchase.findMany(),
+      prisma.voucher.findMany(),
+      prisma.journalVoucherLine.findMany({ include: { voucher: true } })
+    ]);
     
     let allTxns: UnifiedTransaction[] = [];
     
